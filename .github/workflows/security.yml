@@ -1,0 +1,44 @@
+name: Security Scan
+
+on:
+  push:
+    branches: [main]
+  schedule:
+    - cron: "0 6 * * 1"     # every Monday at 6 AM
+
+jobs:
+  # ── Dependency vulnerability scan ────────────────
+  dependency-scan:
+    name: 🔒 Dependency Vulnerabilities
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install pip-audit
+        run: pip install pip-audit
+
+      - name: Audit dependencies
+        run: pip-audit -r requirements.txt --format=markdown || true
+
+  # ── Docker image scan ────────────────────────────
+  docker-scan:
+    name: 🐳 Docker Image Scan (Trivy)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Build image for scanning
+        run: docker build -t pearlcare:scan --target production .
+
+      - name: Run Trivy vulnerability scanner
+        uses: aquasecurity/trivy-action@master
+        with:
+          image-ref: pearlcare:scan
+          format: table
+          exit-code: 0          # set to 1 to fail on HIGH/CRITICAL
+          severity: HIGH,CRITICAL
+          ignore-unfixed: true

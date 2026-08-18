@@ -1,0 +1,571 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>PearlCare — Dental Clinic Management System</title>
+  <link rel="stylesheet" href="/static/css/style.css">
+</head>
+<body>
+
+<div class="app-shell">
+
+  <!-- ═══════════════════════════════
+       SIDEBAR
+  ═══════════════════════════════ -->
+  <nav class="sidebar">
+    <div class="logo">
+      <div class="logo-icon">🦷</div>
+      <div class="logo-text">
+        <h1>PearlCare</h1>
+        <small>Dental Clinic</small>
+      </div>
+    </div>
+
+    <div class="nav-scroller">
+      <div class="nav-section">Main</div>
+      <div class="nav-item" data-page="dashboard" onclick="navigate('dashboard')">
+        <span class="ni">📊</span> Dashboard
+      </div>
+      <div class="nav-item" data-page="patients" onclick="navigate('patients')">
+        <span class="ni">👥</span> Patients
+        <span class="nav-badge" id="nav-badge-patients">0</span>
+      </div>
+      <div class="nav-item" data-page="appointments" onclick="navigate('appointments')">
+        <span class="ni">📅</span> Appointments
+        <span class="nav-badge" id="nav-badge-appts">0</span>
+      </div>
+
+      <div class="nav-section">Records</div>
+      <div class="nav-item" data-page="history" onclick="navigate('history')">
+        <span class="ni">🗂️</span> Patient History
+      </div>
+      <div class="nav-item" data-page="treatments" onclick="navigate('treatments')">
+        <span class="ni">💊</span> Treatments
+      </div>
+
+      <div class="nav-section">System</div>
+      <div class="nav-item" data-page="database" onclick="navigate('database')">
+        <span class="ni">🗄️</span> DB & Cache
+      </div>
+    </div>
+
+    <div class="sidebar-bottom">
+      <div class="status-pill">
+        <div class="status-dot"></div>
+        <span>NoSQL · Redis Cache</span>
+      </div>
+    </div>
+  </nav>
+
+  <!-- ═══════════════════════════════
+       MAIN AREA
+  ═══════════════════════════════ -->
+  <div class="main-area">
+
+    <!-- Topbar -->
+    <div class="topbar">
+      <div class="topbar-title">
+        <span id="topbar-title">Dashboard</span>
+        <small id="topbar-sub">Good day — here's today's overview</small>
+      </div>
+
+      <div class="search-wrap">
+        <span class="search-icon">🔍</span>
+        <input type="text" id="global-search" placeholder="Search patients…" oninput="onSearch(this.value)">
+      </div>
+
+      <div class="cache-live">REDIS</div>
+
+      <button class="btn btn-secondary btn-sm" onclick="navigate('appointments');setTimeout(()=>openApptModal(),300)">📅 Book</button>
+      <button class="btn btn-primary" onclick="openPatientModal()">＋ Patient</button>
+    </div>
+
+    <!-- ─────────────── DASHBOARD ─────────────── -->
+    <div id="page-dashboard" class="page active">
+
+      <div class="stats-row">
+        <div class="stat-card c1">
+          <div class="stat-top-bar"></div>
+          <div class="stat-icon">👥</div>
+          <div class="stat-num" id="stat-patients">—</div>
+          <div class="stat-label">Total Patients</div>
+          <div class="stat-sub">Registered in system</div>
+        </div>
+        <div class="stat-card c2">
+          <div class="stat-top-bar"></div>
+          <div class="stat-icon">📅</div>
+          <div class="stat-num" id="stat-appts">—</div>
+          <div class="stat-label">Appointments</div>
+          <div class="stat-sub">All time</div>
+        </div>
+        <div class="stat-card c3">
+          <div class="stat-top-bar"></div>
+          <div class="stat-icon">🦷</div>
+          <div class="stat-num" id="stat-today">—</div>
+          <div class="stat-label">Today's Visits</div>
+          <div class="stat-sub">Checkup & Surgery</div>
+        </div>
+        <div class="stat-card c4">
+          <div class="stat-top-bar"></div>
+          <div class="stat-icon">✅</div>
+          <div class="stat-num" id="stat-completed">—</div>
+          <div class="stat-label">Completed</div>
+          <div class="stat-sub">Total finished</div>
+        </div>
+      </div>
+
+      <div class="grid3">
+        <div class="card">
+          <div class="card-header">
+            <h3>📅 Today's Appointments</h3>
+            <button class="btn btn-secondary btn-sm" onclick="navigate('appointments')">View All →</button>
+          </div>
+          <div class="card-body" id="today-list">
+            <div class="page-loader"><div class="loader"></div></div>
+          </div>
+        </div>
+        <div class="card">
+          <div class="card-header"><h3>🕐 Recent Activity</h3></div>
+          <div class="card-body" id="recent-activity" style="display:flex;flex-direction:column;gap:12px">
+            <div class="page-loader"><div class="loader"></div></div>
+          </div>
+        </div>
+      </div>
+    </div>
+
+    <!-- ─────────────── PATIENTS ─────────────── -->
+    <div id="page-patients" class="page">
+      <div class="card">
+        <div class="card-header">
+          <h3>All Patients</h3>
+          <div class="flex gap10">
+            <input type="text" id="patient-search" class="form-input" style="width:180px;padding:7px 12px;font-size:12px" placeholder="Search…" oninput="loadPatients()">
+            <select id="filter-blood" class="form-input" style="width:110px;padding:7px 10px;font-size:12px" onchange="loadPatients()">
+              <option value="">Blood Type</option>
+              <option>A+</option><option>A-</option><option>B+</option><option>B-</option>
+              <option>O+</option><option>O-</option><option>AB+</option><option>AB-</option>
+            </select>
+            <select id="filter-status" class="form-input" style="width:110px;padding:7px 10px;font-size:12px" onchange="loadPatients()">
+              <option value="">Status</option><option>Active</option><option>Inactive</option>
+            </select>
+            <button class="btn btn-primary" onclick="openPatientModal()">＋ Add Patient</button>
+          </div>
+        </div>
+        <div id="patients-tbody-wrap">
+          <div class="page-loader"><div class="loader"></div></div>
+        </div>
+      </div>
+    </div>
+
+    <!-- ─────────────── APPOINTMENTS ─────────────── -->
+    <div id="page-appointments" class="page">
+      <div class="card">
+        <div class="card-header">
+          <h3>All Appointments</h3>
+          <div class="flex gap10">
+            <select id="filter-appt-type" class="form-input" style="width:130px;padding:7px 10px;font-size:12px" onchange="loadAppointments()">
+              <option value="">All Types</option>
+              <option>Checkup</option><option>Surgery</option><option>Cleaning</option>
+              <option>Whitening</option><option>X-Ray</option><option>Consultation</option>
+              <option>Root Canal</option><option>Extraction</option>
+            </select>
+            <select id="filter-appt-status" class="form-input" style="width:130px;padding:7px 10px;font-size:12px" onchange="loadAppointments()">
+              <option value="">All Status</option>
+              <option>Scheduled</option><option>Completed</option><option>Cancelled</option>
+            </select>
+            <button class="btn btn-primary" onclick="openApptModal()">📅 Book Appointment</button>
+          </div>
+        </div>
+        <div id="appts-tbody-wrap">
+          <div class="page-loader"><div class="loader"></div></div>
+        </div>
+      </div>
+    </div>
+
+    <!-- ─────────────── HISTORY ─────────────── -->
+    <div id="page-history" class="page">
+      <div class="grid2">
+        <div class="card">
+          <div class="card-header"><h3>🗂️ Patient Records</h3></div>
+          <div class="card-body">
+            <input type="text" id="history-search" class="form-input mb14" placeholder="Search patient…"
+              oninput="renderHistoryList(STATE.patients, this.value)">
+            <div id="history-patient-list" style="max-height:520px;overflow-y:auto">
+              <div class="page-loader"><div class="loader"></div></div>
+            </div>
+          </div>
+        </div>
+        <div class="card">
+          <div class="card-header"><h3>Select a patient</h3></div>
+          <div class="card-body">
+            <div class="empty">
+              <div class="empty-icon">👤</div>
+              <p>Click a patient on the left to view their complete medical history</p>
+            </div>
+          </div>
+        </div>
+      </div>
+    </div>
+
+    <!-- ─────────────── TREATMENTS ─────────────── -->
+    <div id="page-treatments" class="page">
+      <div class="stats-row" style="grid-template-columns:repeat(3,1fr)">
+        <div class="stat-card c1">
+          <div class="stat-top-bar"></div>
+          <div class="stat-icon">🔬</div>
+          <div class="stat-num" id="t-stat-checkup">—</div>
+          <div class="stat-label">Checkups</div>
+        </div>
+        <div class="stat-card c2">
+          <div class="stat-top-bar"></div>
+          <div class="stat-icon">⚕️</div>
+          <div class="stat-num" id="t-stat-surgery">—</div>
+          <div class="stat-label">Surgeries</div>
+        </div>
+        <div class="stat-card c3">
+          <div class="stat-top-bar"></div>
+          <div class="stat-icon">🦷</div>
+          <div class="stat-num" id="t-stat-other">—</div>
+          <div class="stat-label">Other Procedures</div>
+        </div>
+      </div>
+
+      <div class="grid2 mb18">
+        <div class="card">
+          <div class="card-header"><h3>💊 Add Treatment Record</h3></div>
+          <div class="card-body">
+            <div class="form-grid">
+              <div class="form-group">
+                <label class="form-label">Patient *</label>
+                <select id="tr-patient" class="form-input"><option value="">Select patient…</option></select>
+              </div>
+              <div class="form-group">
+                <label class="form-label">Treatment Type *</label>
+                <select id="tr-type" class="form-input">
+                  <option>Checkup</option><option>Surgery</option><option>Cleaning</option>
+                  <option>Whitening</option><option>Root Canal</option><option>Extraction</option>
+                  <option>Filling</option><option>Crown</option><option>Braces</option><option>X-Ray</option>
+                </select>
+              </div>
+              <div class="form-group">
+                <label class="form-label">Date *</label>
+                <input type="date" id="tr-date" class="form-input">
+              </div>
+              <div class="form-group">
+                <label class="form-label">Doctor *</label>
+                <input type="text" id="tr-doctor" class="form-input" placeholder="Dr. …">
+              </div>
+              <div class="form-group">
+                <label class="form-label">Tooth No.</label>
+                <input type="text" id="tr-tooth" class="form-input" placeholder="e.g. 11, 21, 36">
+              </div>
+              <div class="form-group">
+                <label class="form-label">Cost (₹)</label>
+                <input type="number" id="tr-cost" class="form-input" placeholder="0">
+              </div>
+              <div class="form-group span2">
+                <label class="form-label">Notes / Prescription</label>
+                <textarea id="tr-notes" class="form-input" placeholder="Diagnosis, procedure notes, medications…"></textarea>
+              </div>
+            </div>
+            <div class="mt16" style="display:flex;justify-content:flex-end">
+              <button id="btn-save-treatment" class="btn btn-primary" onclick="saveTreatment()">💾 Save Record</button>
+            </div>
+          </div>
+        </div>
+
+        <div class="card" style="align-self:start">
+          <div class="card-header"><h3>⚡ Quick Stats</h3></div>
+          <div class="card-body">
+            <div style="font-size:13px;color:var(--text3);margin-bottom:14px">Doctors on roster</div>
+            ${["Dr. Anjali Sharma","Dr. Rohan Mehta","Dr. Priya Nair","Dr. Vikram Patel"].map(d => `
+              <div class="flex-center gap10 mb8">
+                <div class="avatar avatar-sm" style="background:var(--surface3);color:var(--text2);font-size:10px">DR</div>
+                <span style="font-size:13px;color:var(--text2)">${d}</span>
+              </div>`).join("")}
+          </div>
+        </div>
+      </div>
+
+      <div class="card">
+        <div class="card-header"><h3>Recent Treatment Records</h3></div>
+        <div id="treats-table-wrap">
+          <div class="page-loader"><div class="loader"></div></div>
+        </div>
+      </div>
+    </div>
+
+    <!-- ─────────────── DATABASE ─────────────── -->
+    <div id="page-database" class="page">
+      <div class="grid2 mb18">
+        <!-- NoSQL Collections -->
+        <div class="card">
+          <div class="card-header"><h3>🗄️ NoSQL Database (File-based)</h3></div>
+          <div class="card-body">
+            <div class="db-coll">
+              <div class="db-coll-left">
+                <div class="name">patients</div>
+                <div class="sub">Collection · JSON store</div>
+              </div>
+              <div class="db-coll-right">
+                <div class="count" id="db-patients-count">—</div>
+                <div class="size">documents</div>
+              </div>
+            </div>
+            <div class="db-coll">
+              <div class="db-coll-left">
+                <div class="name">appointments</div>
+                <div class="sub">Collection · JSON store</div>
+              </div>
+              <div class="db-coll-right">
+                <div class="count" id="db-appts-count">—</div>
+                <div class="size">documents</div>
+              </div>
+            </div>
+            <div class="db-coll">
+              <div class="db-coll-left">
+                <div class="name">treatments</div>
+                <div class="sub">Collection · JSON store</div>
+              </div>
+              <div class="db-coll-right">
+                <div class="count" id="db-treats-count">—</div>
+                <div class="size">documents</div>
+              </div>
+            </div>
+
+            <hr class="divider">
+
+            <div class="form-group mb8">
+              <label class="form-label">Query Console (MongoDB-style)</label>
+              <textarea id="db-query" class="query-box form-input" style="min-height:60px;font-family:monospace;font-size:12px;margin-top:8px"
+                placeholder='db.patients.find({})&#10;db.appointments.find({})'>db.patients.find({})</textarea>
+            </div>
+            <button class="btn btn-secondary btn-sm" onclick="runQuery()">▶ Execute Query</button>
+            <div id="query-result" class="query-result mt12">// Results appear here…</div>
+          </div>
+        </div>
+
+        <!-- Redis Cache -->
+        <div class="card">
+          <div class="card-header">
+            <h3>⚡ Redis Cache (fakeredis)</h3>
+            <div class="cache-live">LIVE</div>
+          </div>
+          <div class="card-body">
+            <div id="cache-entries">
+              <div class="page-loader"><div class="loader"></div></div>
+            </div>
+
+            <hr class="divider">
+
+            <div class="mb14">
+              <div class="fs12 c-text3 mb8">Cache Performance</div>
+              <div class="flex-center gap10 mb8">
+                <div class="progress" style="flex:1"><div class="progress-fill" id="cache-hit-bar" style="width:0%"></div></div>
+                <span class="fw6 c-accent" id="cache-hit-pct">0%</span>
+              </div>
+              <div class="flex gap10 fs12">
+                <span>Hits: <span class="fw6 c-green" id="cache-hits">0</span></span>
+                <span>Misses: <span class="fw6 c-red" id="cache-misses">0</span></span>
+              </div>
+            </div>
+
+            <div class="flex gap10">
+              <button class="btn btn-secondary btn-sm" onclick="flushCache()">🗑️ Flush Cache</button>
+              <button class="btn btn-secondary btn-sm" onclick="warmupCache()">🔥 Warm Up</button>
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <!-- Collection Viewer -->
+      <div class="card">
+        <div class="card-header">
+          <h3>📄 Collection Viewer</h3>
+          <div class="flex gap10">
+            <button class="btn btn-secondary btn-sm" onclick="viewCollection('patients')">patients</button>
+            <button class="btn btn-secondary btn-sm" onclick="viewCollection('appointments')">appointments</button>
+            <button class="btn btn-secondary btn-sm" onclick="viewCollection('treatments')">treatments</button>
+          </div>
+        </div>
+        <div class="card-body">
+          <pre id="collection-viewer" class="query-result" style="min-height:220px">// Select a collection above to inspect documents</pre>
+        </div>
+      </div>
+    </div>
+
+  </div><!-- /main-area -->
+</div><!-- /app-shell -->
+
+<!-- ═══════════════════════════════
+     MODALS
+═══════════════════════════════ -->
+
+<!-- Add / Edit Patient -->
+<div class="modal-overlay" id="modal-patient">
+  <div class="modal">
+    <div class="modal-head">
+      <h3 id="modal-patient-title">Add New Patient</h3>
+      <button class="modal-close" onclick="closeModal('modal-patient')">✕</button>
+    </div>
+    <div class="modal-body">
+      <div class="form-grid">
+        <div class="form-group">
+          <label class="form-label">First Name *</label>
+          <input id="p-fname" class="form-input" placeholder="First name">
+        </div>
+        <div class="form-group">
+          <label class="form-label">Last Name *</label>
+          <input id="p-lname" class="form-input" placeholder="Last name">
+        </div>
+        <div class="form-group">
+          <label class="form-label">Date of Birth *</label>
+          <input type="date" id="p-dob" class="form-input">
+        </div>
+        <div class="form-group">
+          <label class="form-label">Gender</label>
+          <select id="p-gender" class="form-input">
+            <option>Male</option><option>Female</option><option>Other</option>
+          </select>
+        </div>
+        <div class="form-group">
+          <label class="form-label">Phone *</label>
+          <input id="p-phone" class="form-input" placeholder="+91 98765 43210">
+        </div>
+        <div class="form-group">
+          <label class="form-label">Email</label>
+          <input type="email" id="p-email" class="form-input" placeholder="patient@email.com">
+        </div>
+        <div class="form-group">
+          <label class="form-label">Blood Type</label>
+          <select id="p-blood" class="form-input">
+            <option>A+</option><option>A-</option><option>B+</option><option>B-</option>
+            <option>O+</option><option>O-</option><option>AB+</option><option>AB-</option>
+          </select>
+        </div>
+        <div class="form-group">
+          <label class="form-label">Status</label>
+          <select id="p-status" class="form-input">
+            <option>Active</option><option>Inactive</option>
+          </select>
+        </div>
+        <div class="form-group span2">
+          <label class="form-label">Address</label>
+          <input id="p-address" class="form-input" placeholder="Full address">
+        </div>
+        <div class="form-group span2">
+          <label class="form-label">Medical Allergies / Notes</label>
+          <textarea id="p-allergies" class="form-input" placeholder="e.g. Allergic to penicillin, diabetic…"></textarea>
+        </div>
+        <div class="form-group">
+          <label class="form-label">Emergency Contact Name</label>
+          <input id="p-em-name" class="form-input" placeholder="Contact person name">
+        </div>
+        <div class="form-group">
+          <label class="form-label">Emergency Contact Phone</label>
+          <input id="p-em-phone" class="form-input" placeholder="+91 …">
+        </div>
+      </div>
+    </div>
+    <div class="modal-foot">
+      <button class="btn btn-secondary" onclick="closeModal('modal-patient')">Cancel</button>
+      <button id="btn-save-patient" class="btn btn-primary" onclick="savePatient()">💾 Save Patient</button>
+    </div>
+  </div>
+</div>
+
+<!-- Book Appointment -->
+<div class="modal-overlay" id="modal-appt">
+  <div class="modal">
+    <div class="modal-head">
+      <h3>📅 Book Appointment</h3>
+      <button class="modal-close" onclick="closeModal('modal-appt')">✕</button>
+    </div>
+    <div class="modal-body">
+      <div class="form-grid">
+        <div class="form-group span2">
+          <label class="form-label">Patient *</label>
+          <select id="a-patient" class="form-input" onchange="onPatientSelect(this.value)">
+            <option value="">— Select existing patient —</option>
+          </select>
+        </div>
+        <div class="walkin-divider" style="grid-column:1/-1">or enter name manually (walk-in)</div>
+        <div class="form-group span2">
+          <label class="form-label">Patient Name (Walk-in)</label>
+          <input id="a-walkin-name" class="form-input" placeholder="Type patient full name…"
+            oninput="if(this.value.trim()){document.getElementById('a-patient').value='';}" >
+        </div>
+        <div class="form-group">
+          <label class="form-label">Appointment Type *</label>
+          <select id="a-type" class="form-input">
+            <option>Checkup</option><option>Surgery</option><option>Cleaning</option>
+            <option>Whitening</option><option>X-Ray</option><option>Consultation</option>
+            <option>Root Canal</option><option>Extraction</option>
+          </select>
+        </div>
+        <div class="form-group">
+          <label class="form-label">Doctor *</label>
+          <select id="a-doctor" class="form-input">
+            <option>Dr. Anjali Sharma</option>
+            <option>Dr. Rohan Mehta</option>
+            <option>Dr. Priya Nair</option>
+            <option>Dr. Vikram Patel</option>
+          </select>
+        </div>
+        <div class="form-group">
+          <label class="form-label">Date *</label>
+          <input type="date" id="a-date" class="form-input" onchange="renderSlots()">
+        </div>
+        <div class="form-group">
+          <label class="form-label">Duration</label>
+          <select id="a-duration" class="form-input">
+            <option value="30">30 minutes</option>
+            <option value="45">45 minutes</option>
+            <option value="60">1 hour</option>
+            <option value="90">1.5 hours</option>
+            <option value="120">2 hours</option>
+          </select>
+        </div>
+        <div class="form-group span2">
+          <label class="form-label">Available Time Slots</label>
+          <div class="slot-grid" id="slot-grid">
+            <div class="page-loader" style="grid-column:1/-1"><div class="loader"></div></div>
+          </div>
+        </div>
+        <div class="form-group span2">
+          <label class="form-label">Notes</label>
+          <textarea id="a-notes" class="form-input" placeholder="Special instructions or patient concerns…"></textarea>
+        </div>
+      </div>
+    </div>
+    <div class="modal-foot">
+      <button class="btn btn-secondary" onclick="closeModal('modal-appt')">Cancel</button>
+      <button id="btn-save-appt" class="btn btn-primary" onclick="saveAppt()">📅 Confirm Booking</button>
+    </div>
+  </div>
+</div>
+
+<!-- View Patient -->
+<div class="modal-overlay" id="modal-view">
+  <div class="modal modal-lg">
+    <div class="modal-head">
+      <h3 id="view-patient-title">Patient Details</h3>
+      <button class="modal-close" onclick="closeModal('modal-view')">✕</button>
+    </div>
+    <div class="modal-body tab-scope" id="view-body">
+      <div class="page-loader"><div class="loader"></div></div>
+    </div>
+    <div class="modal-foot">
+      <button class="btn btn-secondary btn-sm" onclick="closeModal('modal-view')">Close</button>
+      <button id="btn-book-from-view" class="btn btn-primary btn-sm">📅 Book Appointment</button>
+    </div>
+  </div>
+</div>
+
+<!-- Toasts -->
+<div id="toasts"></div>
+
+<script src="/static/js/app.js"></script>
+</body>
+</html>

@@ -1,0 +1,177 @@
+version: "3.9"
+
+# ═══════════════════════════════════════════════════════
+#  PearlCare — Production Docker Compose Stack
+#
+#  Services:
+#    nginx      → reverse proxy, rate limiting, static files
+#    pearlcare  → FastAPI + Gunicorn (app)
+#    redis      → real Redis cache
+#    prometheus → metrics scraping
+#    grafana    → metrics dashboard (optional)
+# ═══════════════════════════════════════════════════════
+
+services:
+
+  # ─────────────────────────────────────
+  # Nginx — reverse proxy + static files
+  # ─────────────────────────────────────
+  nginx:
+    image: nginx:1.27-alpine
+    container_name: pearlcare_nginx
+    restart: unless-stopped
+    ports:
+      - "${NGINX_PORT:-80}:80"
+      - "${NGINX_SSL_PORT:-443}:443"
+    volumes:
+      - ./nginx/nginx.conf:/etc/nginx/conf.d/default.conf:ro
+      - ./static:/app/static:ro
+      - nginx_logs:/var/log/nginx
+      # Uncomment for SSL:
+      # - ./nginx/ssl:/etc/nginx/ssl:ro
+    depends_on:
+      pearlcare:
+        condition: service_healthy
+    networks:
+      - pearlcare_net
+    logging:
+      driver: "json-file"
+      options:
+        max-size: "10m"
+        max-file: "5"
+
+  # ─────────────────────────────────────
+  # PearlCare App — FastAPI + Gunicorn
+  # ─────────────────────────────────────
+  pearlcare:
+    build:
+      context: .
+      dockerfile: Dockerfile
+      target: production
+    container_name: pearlcare_app
+    image: pearlcare:latest
+    restart: unless-stopped
+    # NOT exposed to host directly — Nginx sits in front
+    expose:
+      - "8000"
+    volumes:
+      - db_data:/app/data
+      - app_logs:/app/logs
+      - ./db.json:/app/db.json
+    env_file:
+      - .env
+    environment:
+      - APP_ENV=production
+      - REDIS_HOST=redis
+      - REDIS_PORT=6379
+      - DB_PATH=/app/db.json
+    depends_on:
+      redis:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:8000/health"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 20s
+    networks:
+      - pearlcare_net
+    logging:
+      driver: "json-file"
+      options:
+        max-size: "10m"
+        max-file: "5"
+
+  # ─────────────────────────────────────
+  # Redis — production cache
+  # ─────────────────────────────────────
+  redis:
+    image: redis:7.4-alpine
+    container_name: pearlcare_redis
+    restart: unless-stopped
+    command: >
+      redis-server
+      --maxmemory 256mb
+      --maxmemory-policy allkeys-lru
+      --save 60 1
+      --appendonly yes
+    expose:
+      - "6379"
+    volumes:
+      - redis_data:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+    networks:
+      - pearlcare_net
+    logging:
+      driver: "json-file"
+      options:
+        max-size: "5m"
+        max-file: "3"
+
+  # ─────────────────────────────────────
+  # Prometheus — metrics collection
+  # ─────────────────────────────────────
+  prometheus:
+    image: prom/prometheus:v2.55.0
+    container_name: pearlcare_prometheus
+    restart: unless-stopped
+    ports:
+      - "9090:9090"
+    volumes:
+      - ./monitoring/prometheus.yml:/etc/prometheus/prometheus.yml:ro
+      - prometheus_data:/prometheus
+    command:
+      - "--config.file=/etc/prometheus/prometheus.yml"
+      - "--storage.tsdb.retention.time=15d"
+      - "--web.console.libraries=/usr/share/prometheus/console_libraries"
+      - "--web.console.templates=/usr/share/prometheus/consoles"
+    networks:
+      - pearlcare_net
+    profiles: ["monitoring"]   # only starts with: docker compose --profile monitoring up
+
+  # ─────────────────────────────────────
+  # Grafana — metrics visualisation
+  # ─────────────────────────────────────
+  grafana:
+    image: grafana/grafana:11.3.0
+    container_name: pearlcare_grafana
+    restart: unless-stopped
+    ports:
+      - "3000:3000"
+    volumes:
+      - grafana_data:/var/lib/grafana
+      - ./monitoring/grafana-datasource.yml:/etc/grafana/provisioning/datasources/prometheus.yml:ro
+    environment:
+      - GF_SECURITY_ADMIN_USER=admin
+      - GF_SECURITY_ADMIN_PASSWORD=pearlcare_admin
+      - GF_USERS_ALLOW_SIGN_UP=false
+    depends_on:
+      - prometheus
+    networks:
+      - pearlcare_net
+    profiles: ["monitoring"]
+
+# ─────────────────────────────────────
+# Volumes
+# ─────────────────────────────────────
+volumes:
+  db_data:
+  app_logs:
+  nginx_logs:
+  redis_data:
+  prometheus_data:
+  grafana_data:
+
+# ─────────────────────────────────────
+# Networks
+# ─────────────────────────────────────
+networks:
+  pearlcare_net:
+    driver: bridge
+    ipam:
+      config:
+        - subnet: 172.20.0.0/16

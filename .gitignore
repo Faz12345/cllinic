@@ -1,0 +1,102 @@
+# ═══════════════════════════════════════════════════
+#  PearlCare — .gitignore
+# ═══════════════════════════════════════════════════
+
+# ── Secrets & environment ────────────────────────
+.env
+*.env
+!.env.example
+
+# ── Database (runtime data — never commit) ───────
+db.json
+backups/
+*.db
+*.sqlite
+
+# ── Python ───────────────────────────────────────
+__pycache__/
+*.py[cod]
+*$py.class
+*.pyo
+*.pyd
+.Python
+*.egg
+*.egg-info/
+dist/
+build/
+eggs/
+.eggs/
+lib/
+lib64/
+parts/
+sdist/
+var/
+wheels/
+*.whl
+MANIFEST
+
+# ── Virtual environments ─────────────────────────
+venv/
+env/
+.venv/
+ENV/
+.env.bak
+
+# ── Logs ─────────────────────────────────────────
+logs/
+*.log
+log/
+
+# ── Docker leftovers ─────────────────────────────
+.docker/
+
+# ── SSL certs (never commit private keys!) ───────
+nginx/ssl/
+*.pem
+*.key
+*.crt
+*.p12
+*.pfx
+
+# ── IDE / editors ────────────────────────────────
+.vscode/
+.idea/
+*.swp
+*.swo
+*~
+.project
+.classpath
+.settings/
+*.sublime-workspace
+*.sublime-project
+
+# ── OS ───────────────────────────────────────────
+.DS_Store
+.DS_Store?
+._*
+.Spotlight-V100
+.Trashes
+ehthumbs.db
+Thumbs.db
+desktop.ini
+
+# ── Testing ──────────────────────────────────────
+.pytest_cache/
+.coverage
+htmlcov/
+coverage.xml
+*.cover
+.tox/
+.nox/
+
+# ── Temporary / build artefacts ──────────────────
+*.zip
+*.tar.gz
+tmp/
+temp/
+.tmp/
+{static/
+
+# ── Monitoring data (runtime) ────────────────────
+prometheus_data/
+grafana_data/
