@@ -95,7 +95,9 @@ jobs:
 
             echo "💾 Backing up database…"
             mkdir -p backups
-            cp db.json backups/db_$(date +%Y%m%d_%H%M%S).json 2>/dev/null || true
+            BACKUP="pearlcare_$(date +%Y%m%d_%H%M%S).archive"
+            docker compose exec -T mongo mongodump --archive="/tmp/$BACKUP" --gzip
+            docker compose cp "mongo:/tmp/$BACKUP" "backups/$BACKUP"
 
             echo "🔄 Updating docker-compose.yml…"
             git pull origin main
@@ -139,8 +141,8 @@ jobs:
 
           check "$BASE_URL/health"         200
           check "$BASE_URL/ready"          200
-          check "$BASE_URL/api/stats"      200
-          check "$BASE_URL/api/patients"   200
+          check "$BASE_URL/api/stats"      401
+          check "$BASE_URL/api/patients"   401
 
           echo "✅ All smoke tests passed!"
 

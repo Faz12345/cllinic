@@ -3,7 +3,7 @@
 #  PearlCare — Production Management Script
 #
 #  Usage:
-#    ./deploy.sh setup       → first-time setup (.env, db.json)
+#    ./deploy.sh setup       → first-time setup (.env, MongoDB/Redis)
 #    ./deploy.sh up          → start all services
 #    ./deploy.sh down        → stop all services
 #    ./deploy.sh restart     → rolling restart (zero-downtime)
@@ -13,7 +13,7 @@
 #    ./deploy.sh status      → health + container status
 #    ./deploy.sh shell       → bash inside app container
 #    ./deploy.sh monitoring  → start with Prometheus + Grafana
-#    ./deploy.sh backup      → backup db.json
+#    ./deploy.sh backup      → backup MongoDB
 #    ./deploy.sh clean       → remove everything
 # ═══════════════════════════════════════════════════════
 
@@ -52,15 +52,9 @@ case "$cmd" in
       SECRET=$(python3 -c "import secrets; print(secrets.token_hex(32))" 2>/dev/null || openssl rand -hex 32)
       sed -i "s/CHANGE_ME_use_openssl_rand_hex_32_output/$SECRET/" .env
       echo -e "${GREEN}  ✅ .env created with random SECRET_KEY${NC}"
-      echo -e "${YELLOW}  ⚠️  Edit .env and set your domain in ALLOWED_HOSTS${NC}"
+      echo -e "${YELLOW}  ⚠️  Edit .env and set your domain in CORS_ORIGINS${NC}"
     else
       echo "  .env already exists — skipping"
-    fi
-
-    # Create empty db.json if missing
-    if [ ! -f db.json ]; then
-      echo '{"patients":[],"appointments":[],"treatments":[],"activity":[]}' > db.json
-      echo -e "${GREEN}  ✅ db.json initialised${NC}"
     fi
 
     # Ensure log dirs exist
@@ -154,10 +148,11 @@ case "$cmd" in
   backup)
     TIMESTAMP=$(date +%Y%m%d_%H%M%S)
     mkdir -p backups
-    cp db.json "backups/db_${TIMESTAMP}.json"
-    echo -e "${GREEN}✅ Backup saved: backups/db_${TIMESTAMP}.json${NC}"
+    $COMPOSE exec -T mongo mongodump --archive="/tmp/pearlcare_${TIMESTAMP}.archive" --gzip
+    $COMPOSE cp mongo:/tmp/pearlcare_${TIMESTAMP}.archive "backups/pearlcare_${TIMESTAMP}.archive"
+    echo -e "${GREEN}✅ MongoDB backup saved: backups/pearlcare_${TIMESTAMP}.archive${NC}"
     # Keep only last 10 backups
-    ls -t backups/db_*.json | tail -n +11 | xargs rm -f 2>/dev/null || true
+    ls -t backups/pearlcare_*.archive | tail -n +11 | xargs rm -f 2>/dev/null || true
     ;;
 
   # ── Remove everything ────────────────────────────

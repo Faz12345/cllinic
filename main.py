@@ -1,453 +1,317 @@
-"""
-PearlCare Dental Clinic – FastAPI Backend  (PRODUCTION)
-NoSQL:  JSON file-based document store
-Cache:  Real Redis in production, fakeredis fallback for dev
-Server: Gunicorn + UvicornWorker
-"""
+"""PearlCare Dental Clinic API.
 
+MongoDB is the production source of truth, Redis is used for cache and
+short-lived auth state, and the memory repository is only enabled for tests.
+"""
+from datetime import date, datetime, timedelta, timezone
+import hashlib
 import json
-import uuid
-import os
 import logging
-from datetime import date, datetime
-from typing import Optional, List
+import os
+import secrets
+import smtplib
+import uuid
+from email.message import EmailMessage
 from pathlib import Path
+from typing import Any, Optional
 
+import redis
 import fakeredis
-try:
-    import redis as real_redis
-    _redis_available = True
-except ImportError:
-    _redis_available = False
-
-from fastapi import FastAPI, HTTPException, Query
-from fastapi.staticfiles import StaticFiles
-from fastapi.responses import FileResponse, JSONResponse
+from fastapi import Depends, FastAPI, HTTPException, Query
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.middleware.gzip import GZipMiddleware
-from pydantic import BaseModel, Field
+from fastapi.responses import FileResponse, JSONResponse
+from fastapi.security import OAuth2PasswordBearer
+from fastapi.staticfiles import StaticFiles
+from jose import JWTError, jwt
+from passlib.context import CryptContext
+from pydantic import BaseModel, EmailStr, Field, SecretStr
+from pymongo import ASCENDING, MongoClient, ReturnDocument
+from pymongo.errors import DuplicateKeyError
 
-# ── Logging ─────────────────────────────────────────────
-logging.basicConfig(
-    level=logging.INFO,
-    format="%(asctime)s | %(levelname)s | %(name)s | %(message)s",
-)
+logging.basicConfig(level=os.getenv("LOG_LEVEL", "INFO").upper(), format="%(asctime)s | %(levelname)s | %(name)s | %(message)s")
 logger = logging.getLogger("pearlcare")
-
-# ── Environment ─────────────────────────────────────────
-APP_ENV   = os.getenv("APP_ENV", "development")
-DB_PATH   = os.getenv("DB_PATH", str(Path(__file__).parent / "db.json"))
-REDIS_HOST = os.getenv("REDIS_HOST", "localhost")
-REDIS_PORT = int(os.getenv("REDIS_PORT", 6379))
-REDIS_DB   = int(os.getenv("REDIS_DB", 0))
-REDIS_PASS = os.getenv("REDIS_PASSWORD", None)
-
+APP_ENV = os.getenv("APP_ENV", "development")
 IS_PROD = APP_ENV == "production"
-logger.info("Starting PearlCare | env=%s | db=%s", APP_ENV, DB_PATH)
-
-# ─────────────────────────────────────────
-# App Setup
-# ─────────────────────────────────────────
-app = FastAPI(
-    title="PearlCare Dental Clinic API",
-    version="2.0.0",
-    docs_url="/api/docs" if not IS_PROD else None,   # hide Swagger in prod
-    redoc_url="/api/redoc" if not IS_PROD else None,
-)
-
-# ── Middleware ───────────────────────────────────────
-app.add_middleware(GZipMiddleware, minimum_size=1000)
-app.add_middleware(
-    CORSMiddleware,
-    allow_origins=["*"] if not IS_PROD else os.getenv("ALLOWED_HOSTS", "").split(","),
-    allow_methods=["*"],
-    allow_headers=["*"],
-)
-
 BASE = Path(__file__).parent
+MONGO_URI = os.getenv("MONGO_URI", "mongodb://localhost:27017")
+MONGO_DB = os.getenv("MONGO_DB", "pearlcare")
+REDIS_URL = os.getenv("REDIS_URL") or f"redis://:{os.getenv('REDIS_PASSWORD', '')}@{os.getenv('REDIS_HOST', 'localhost')}:{os.getenv('REDIS_PORT', '6379')}/{os.getenv('REDIS_DB', '0')}"
+SECRET_KEY = os.getenv("SECRET_KEY", "development-only-change-me")
+if IS_PROD and (SECRET_KEY == "development-only-change-me" or len(SECRET_KEY) < 32):
+    raise RuntimeError("SECRET_KEY must be a random value of at least 32 characters in production")
+JWT_ALGORITHM = "HS256"
+ACCESS_MINUTES = int(os.getenv("ACCESS_TOKEN_MINUTES", "15"))
+REFRESH_DAYS = int(os.getenv("REFRESH_TOKEN_DAYS", "7"))
+RESET_MINUTES = int(os.getenv("RESET_TOKEN_MINUTES", "30"))
+FRONTEND_URL = os.getenv("FRONTEND_URL", "http://localhost")
+
+app = FastAPI(title="PearlCare Dental Clinic API", version="3.0.0", docs_url=None if IS_PROD else "/api/docs", redoc_url=None if IS_PROD else "/api/redoc")
+app.add_middleware(GZipMiddleware, minimum_size=1000)
+origins = [x.strip() for x in os.getenv("CORS_ORIGINS", FRONTEND_URL).split(",") if x.strip()]
+app.add_middleware(CORSMiddleware, allow_origins=origins, allow_credentials=True, allow_methods=["GET", "POST", "PUT", "PATCH", "DELETE"], allow_headers=["Authorization", "Content-Type"])
 app.mount("/static", StaticFiles(directory=BASE / "static"), name="static")
+pwd_context = CryptContext(schemes=["bcrypt"], deprecated="auto")
+oauth2_scheme = OAuth2PasswordBearer(tokenUrl="/api/auth/login")
 
-# ── Prometheus metrics ───────────────────────────────
-try:
-    from prometheus_fastapi_instrumentator import Instrumentator
-    Instrumentator().instrument(app).expose(app, endpoint="/metrics")
-    logger.info("Prometheus metrics enabled at /metrics")
-except ImportError:
-    logger.warning("prometheus_fastapi_instrumentator not installed — metrics disabled")
-
-# ─────────────────────────────────────────
-# NoSQL Database (JSON file-based, MongoDB-style)
-# ─────────────────────────────────────────
-DB_FILE = Path(DB_PATH)
-
-def _load_db() -> dict:
-    if DB_FILE.exists():
-        with open(DB_FILE) as f:
-            return json.load(f)
-    return {"patients": [], "appointments": [], "treatments": [], "activity": []}
-
-def _save_db(db: dict):
-    with open(DB_FILE, "w") as f:
-        json.dump(db, f, indent=2, default=str)
-
-def get_collection(name: str) -> list:
-    return _load_db().get(name, [])
-
-def insert_doc(collection: str, doc: dict) -> dict:
-    db = _load_db()
-    doc["_id"] = str(uuid.uuid4())[:8].upper()
-    doc["createdAt"] = datetime.now().isoformat()
-    doc["updatedAt"] = datetime.now().isoformat()
-    db[collection].append(doc)
-    _save_db(db)
-    # Invalidate cache
-    REDIS.delete(f"cache:{collection}:all")
-    return doc
-
-def update_doc(collection: str, doc_id: str, update: dict) -> dict:
-    db = _load_db()
-    for i, doc in enumerate(db[collection]):
-        if doc["_id"] == doc_id:
-            db[collection][i].update(update)
-            db[collection][i]["updatedAt"] = datetime.now().isoformat()
-            _save_db(db)
-            REDIS.delete(f"cache:{collection}:all")
-            return db[collection][i]
-    raise HTTPException(404, "Document not found")
-
-def delete_doc(collection: str, doc_id: str):
-    db = _load_db()
-    orig = len(db[collection])
-    db[collection] = [d for d in db[collection] if d["_id"] != doc_id]
-    if len(db[collection]) == orig:
-        raise HTTPException(404, "Document not found")
-    _save_db(db)
-    REDIS.delete(f"cache:{collection}:all")
-
-def find_doc(collection: str, doc_id: str) -> dict:
-    for doc in get_collection(collection):
-        if doc["_id"] == doc_id:
-            return doc
-    raise HTTPException(404, "Document not found")
-
-# ─────────────────────────────────────────
-# Redis Cache — real Redis in prod, fakeredis in dev
-# ─────────────────────────────────────────
-def _connect_redis():
-    if IS_PROD and _redis_available:
-        try:
-            r = real_redis.Redis(
-                host=REDIS_HOST, port=REDIS_PORT, db=REDIS_DB,
-                password=REDIS_PASS, decode_responses=True,
-                socket_connect_timeout=3, socket_timeout=3,
-            )
-            r.ping()
-            logger.info("Connected to Redis at %s:%s", REDIS_HOST, REDIS_PORT)
-            return r
-        except Exception as e:
-            logger.warning("Redis unavailable (%s) — falling back to fakeredis", e)
-    logger.info("Using fakeredis (in-memory cache)")
-    return fakeredis.FakeRedis(decode_responses=True)
-
-REDIS = _connect_redis()
+memory_db: dict[str, list[dict[str, Any]]] = {c: [] for c in ("users", "patients", "appointments", "treatments", "activity")}
+mongo_client: Optional[MongoClient] = None
+mongo_db = None
+REDIS: Optional[redis.Redis] = None
 CACHE_STATS = {"hits": 0, "misses": 0}
 
+def using_memory() -> bool:
+    return APP_ENV == "testing" or os.getenv("DB_BACKEND") == "memory"
+
+def now() -> str:
+    return datetime.now(timezone.utc).isoformat()
+
+def find_doc(collection: str, doc_id: str) -> dict[str, Any]:
+    found = next((d for d in memory_db[collection] if d.get("_id") == doc_id), None) if using_memory() else mongo_db[collection].find_one({"_id": doc_id})
+    if not found:
+        raise HTTPException(404, "Document not found")
+    return found
+
+def all_docs(collection: str) -> list[dict[str, Any]]:
+    return list(memory_db[collection]) if using_memory() else list(mongo_db[collection].find({}))
+
+def serialize(doc: dict[str, Any]) -> dict[str, Any]:
+    result = dict(doc); result.pop("passwordHash", None)
+    if "_id" in result: result["_id"] = str(result["_id"])
+    return result
+
+def invalidate(collection: str, doc_id: Optional[str] = None):
+    keys = [f"cache:{collection}:all", "cache:stats"]
+    if doc_id: keys.append(f"cache:{collection}:{doc_id}")
+    try: REDIS.delete(*keys)
+    except redis.RedisError: logger.exception("Redis cache invalidation failed")
+
+def insert_doc(collection: str, doc: dict[str, Any]) -> dict[str, Any]:
+    doc = dict(doc); doc.setdefault("_id", str(uuid.uuid4())); doc["createdAt"] = doc["updatedAt"] = now()
+    try:
+        memory_db[collection].append(doc) if using_memory() else mongo_db[collection].insert_one(doc)
+    except DuplicateKeyError:
+        raise HTTPException(409, "A record with that identifier already exists")
+    invalidate(collection, doc["_id"]); return serialize(doc)
+
+def update_doc(collection: str, doc_id: str, update: dict[str, Any]) -> dict[str, Any]:
+    update = {k: v for k, v in update.items() if v is not None}; update["updatedAt"] = now()
+    if using_memory():
+        doc = find_doc(collection, doc_id); doc.update(update)
+    else:
+        doc = mongo_db[collection].find_one_and_update({"_id": doc_id}, {"$set": update}, return_document=ReturnDocument.AFTER)
+        if not doc: raise HTTPException(404, "Document not found")
+    invalidate(collection, doc_id); return serialize(doc)
+
+def delete_doc(collection: str, doc_id: str):
+    find_doc(collection, doc_id)
+    if using_memory(): memory_db[collection][:] = [d for d in memory_db[collection] if d.get("_id") != doc_id]
+    else: mongo_db[collection].delete_one({"_id": doc_id})
+    invalidate(collection, doc_id)
+
 def cache_get(key: str):
-    val = REDIS.get(key)
-    if val:
-        CACHE_STATS["hits"] += 1
-        return json.loads(val)
-    CACHE_STATS["misses"] += 1
+    try:
+        value = REDIS.get(key)
+        if value: CACHE_STATS["hits"] += 1; return json.loads(value)
+        CACHE_STATS["misses"] += 1
+    except redis.RedisError: logger.exception("Redis cache read failed")
     return None
 
-def cache_set(key: str, data, ttl: int = 60):
-    REDIS.setex(key, ttl, json.dumps(data, default=str))
+def cache_set(key: str, value: Any, ttl: int):
+    try: REDIS.setex(key, ttl, json.dumps(value, default=str))
+    except redis.RedisError: logger.exception("Redis cache write failed")
 
-# ─────────────────────────────────────────
-# Seed Data
-# ─────────────────────────────────────────
-def seed():
-    db = _load_db()
-    if db["patients"]:
-        return
-    patients = [
-        {"patientId":"PC-0001","firstName":"Meera","lastName":"Kapoor","dob":"1990-05-14","gender":"Female","phone":"+91 98765 11111","email":"meera@email.com","bloodType":"B+","address":"Andheri, Mumbai","allergies":"None","emergencyName":"Raj Kapoor","emergencyPhone":"+91 98765 22222","status":"Active"},
-        {"patientId":"PC-0002","firstName":"Arjun","lastName":"Sharma","dob":"1985-11-22","gender":"Male","phone":"+91 97654 22222","email":"arjun@email.com","bloodType":"O+","address":"Thane, MH","allergies":"Penicillin allergy","emergencyName":"Priya Sharma","emergencyPhone":"+91 97654 33333","status":"Active"},
-        {"patientId":"PC-0003","firstName":"Fatima","lastName":"Sheikh","dob":"2000-03-07","gender":"Female","phone":"+91 96543 33333","email":"fatima@email.com","bloodType":"A+","address":"Navi Mumbai, MH","allergies":"Latex allergy","emergencyName":"Ali Sheikh","emergencyPhone":"+91 96543 44444","status":"Active"},
-        {"patientId":"PC-0004","firstName":"Rahul","lastName":"Verma","dob":"1978-08-19","gender":"Male","phone":"+91 95432 44444","email":"rahul@email.com","bloodType":"AB+","address":"Virar, MH","allergies":"Aspirin sensitivity","emergencyName":"Sunita Verma","emergencyPhone":"+91 95432 55555","status":"Active"},
-        {"patientId":"PC-0005","firstName":"Sneha","lastName":"Patil","dob":"1995-12-30","gender":"Female","phone":"+91 94321 55555","email":"sneha@email.com","bloodType":"O-","address":"Borivali, MH","allergies":"None","emergencyName":"Deepak Patil","emergencyPhone":"+91 94321 66666","status":"Inactive"},
-    ]
-    today = str(date.today())
-    appointments = [
-        {"patientId":"PC-0001","type":"Checkup","date":today,"time":"09:00","doctor":"Dr. Anjali Sharma","duration":30,"notes":"Regular 6-month checkup","status":"Scheduled"},
-        {"patientId":"PC-0002","type":"Surgery","date":today,"time":"11:00","doctor":"Dr. Rohan Mehta","duration":90,"notes":"Wisdom tooth extraction","status":"Scheduled"},
-        {"patientId":"PC-0003","type":"Cleaning","date":today,"time":"14:00","doctor":"Dr. Priya Nair","duration":45,"notes":"Routine cleaning","status":"Scheduled"},
-        {"patientId":"PC-0004","type":"X-Ray","date":"2025-12-01","time":"10:00","doctor":"Dr. Vikram Patel","duration":30,"notes":"Full mouth X-ray","status":"Completed"},
-        {"patientId":"PC-0001","type":"Whitening","date":"2025-11-15","time":"15:00","doctor":"Dr. Anjali Sharma","duration":60,"notes":"In-office whitening session","status":"Completed"},
-    ]
-    treatments = [
-        {"patientId":"PC-0001","type":"Checkup","date":"2025-10-01","doctor":"Dr. Anjali Sharma","tooth":"","cost":500,"notes":"Normal checkup. No issues found. Recommended flossing."},
-        {"patientId":"PC-0002","type":"Root Canal","date":"2025-09-15","doctor":"Dr. Rohan Mehta","tooth":"36","cost":8500,"notes":"Root canal on lower left molar. Antibiotics prescribed: Amoxicillin 500mg."},
-        {"patientId":"PC-0003","type":"Filling","date":"2025-11-01","doctor":"Dr. Priya Nair","tooth":"21","cost":1200,"notes":"Composite filling on upper incisor. No complications."},
-        {"patientId":"PC-0004","type":"X-Ray","date":"2025-12-01","doctor":"Dr. Vikram Patel","tooth":"","cost":600,"notes":"OPG X-ray. Minor bone loss observed. Follow-up in 3 months."},
-    ]
-    for p in patients:
-        insert_doc("patients", p)
-    for a in appointments:
-        insert_doc("appointments", a)
-    for t in treatments:
-        insert_doc("treatments", t)
+def list_cached(collection: str, ttl: int):
+    key = f"cache:{collection}:all"; cached = cache_get(key)
+    if cached is None:
+        cached = [serialize(d) for d in all_docs(collection)]; cache_set(key, cached, ttl)
+    return cached
 
-# ─────────────────────────────────────────
-# Pydantic Models
-# ─────────────────────────────────────────
+def get_current_user(token: str = Depends(oauth2_scheme)) -> dict[str, Any]:
+    error = HTTPException(401, "Invalid or expired authentication token", headers={"WWW-Authenticate": "Bearer"})
+    try:
+        payload = jwt.decode(token, SECRET_KEY, algorithms=[JWT_ALGORITHM]); user_id = payload.get("sub")
+        if not user_id or payload.get("type") != "access": raise error
+        user = find_doc("users", user_id)
+        if user.get("disabled") or payload.get("v", 0) != user.get("tokenVersion", 0): raise error
+        return user
+    except (JWTError, HTTPException): raise error
+
+def require_admin(user=Depends(get_current_user)):
+    if user.get("role") != "admin": raise HTTPException(403, "Administrator access required")
+    return user
+
+def make_token(subject: str, token_type: str, expires: timedelta, version: int = 0) -> str:
+    claims = {"sub": subject, "type": token_type, "v": version, "iat": datetime.now(timezone.utc), "exp": datetime.now(timezone.utc) + expires, "jti": secrets.token_urlsafe(16)}
+    return jwt.encode(claims, SECRET_KEY, algorithm=JWT_ALGORITHM)
+
+def send_reset_email(email: str, reset_token: str):
+    host = os.getenv("SMTP_HOST")
+    if not host:
+        logger.info("Password reset generated for %s; configure SMTP_HOST to deliver it", email); return
+    message = EmailMessage(); message["Subject"] = "PearlCare password reset"; message["From"] = os.getenv("SMTP_FROM", "no-reply@pearlcare.local"); message["To"] = email
+    message.set_content(f"Reset your PearlCare password: {FRONTEND_URL}/?reset_token={reset_token}\nThis link expires in {RESET_MINUTES} minutes.")
+    with smtplib.SMTP(host, int(os.getenv("SMTP_PORT", "587")), timeout=10) as smtp:
+        if os.getenv("SMTP_TLS", "true").lower() == "true": smtp.starttls()
+        if os.getenv("SMTP_USER"): smtp.login(os.getenv("SMTP_USER"), os.getenv("SMTP_PASSWORD", ""))
+        smtp.send_message(message)
+
+def user_by_email(email: str):
+    return next((u for u in memory_db["users"] if u["email"] == email), None) if using_memory() else mongo_db.users.find_one({"email": email})
+
+class RegisterIn(BaseModel):
+    email: EmailStr
+    password: SecretStr = Field(min_length=12)
+class LoginIn(BaseModel):
+    email: EmailStr
+    password: SecretStr
+class RefreshIn(BaseModel): refresh_token: str
+class ForgotIn(BaseModel): email: EmailStr
+class ResetIn(BaseModel):
+    token: str
+    password: SecretStr = Field(min_length=12)
 class PatientIn(BaseModel):
-    patientId: Optional[str] = None
-    firstName: str
-    lastName: str
-    dob: str
-    gender: str
-    phone: str
-    email: Optional[str] = ""
-    bloodType: str
-    address: Optional[str] = ""
-    allergies: Optional[str] = ""
-    emergencyName: Optional[str] = ""
-    emergencyPhone: Optional[str] = ""
-    status: str = "Active"
-
+    patientId: Optional[str] = None; firstName: str; lastName: str; dob: str; gender: str; phone: str; email: Optional[str] = ""; bloodType: str; address: Optional[str] = ""; allergies: Optional[str] = ""; emergencyName: Optional[str] = ""; emergencyPhone: Optional[str] = ""; status: str = "Active"
 class AppointmentIn(BaseModel):
-    patientId: str
-    patientName: Optional[str] = None   # for walk-in / manually entered name
-    type: str
-    date: str
-    time: str
-    doctor: str
-    duration: int = 30
-    notes: Optional[str] = ""
-    status: str = "Scheduled"
-
+    patientId: str; patientName: Optional[str] = None; type: str; date: str; time: str; doctor: str; duration: int = Field(30, ge=15, le=480); notes: Optional[str] = ""; status: str = "Scheduled"
 class TreatmentIn(BaseModel):
-    patientId: str
-    type: str
-    date: str
-    doctor: str
-    tooth: Optional[str] = ""
-    cost: float = 0
-    notes: Optional[str] = ""
+    patientId: str; type: str; date: str; doctor: str; tooth: Optional[str] = ""; cost: float = Field(0, ge=0); notes: Optional[str] = ""
+class StatusUpdate(BaseModel): status: str
 
-class StatusUpdate(BaseModel):
-    status: str
+@app.post("/api/auth/register", status_code=201)
+def register(body: RegisterIn):
+    email = str(body.email).lower()
+    if user_by_email(email): raise HTTPException(409, "Email is already registered")
+    role = "admin" if len(all_docs("users")) == 0 else "staff"
+    user = insert_doc("users", {"email": email, "passwordHash": pwd_context.hash(body.password.get_secret_value()), "role": role, "disabled": False, "tokenVersion": 0})
+    return {"id": user["_id"], "email": email, "role": role}
 
-# ─────────────────────────────────────────
-# Routes – Patients
-# ─────────────────────────────────────────
+@app.post("/api/auth/login")
+def login(body: LoginIn):
+    user = user_by_email(str(body.email).lower())
+    if not user or user.get("disabled") or not pwd_context.verify(body.password.get_secret_value(), user.get("passwordHash", "")): raise HTTPException(401, "Invalid email or password")
+    version = user.get("tokenVersion", 0); access = make_token(user["_id"], "access", timedelta(minutes=ACCESS_MINUTES), version); refresh = make_token(user["_id"], "refresh", timedelta(days=REFRESH_DAYS), version)
+    cache_set(f"auth:refresh:{hashlib.sha256(refresh.encode()).hexdigest()}", user["_id"], REFRESH_DAYS * 86400)
+    return {"access_token": access, "refresh_token": refresh, "token_type": "bearer", "expires_in": ACCESS_MINUTES * 60}
+
+@app.post("/api/auth/refresh")
+def refresh(body: RefreshIn):
+    try: payload = jwt.decode(body.refresh_token, SECRET_KEY, algorithms=[JWT_ALGORITHM])
+    except JWTError: raise HTTPException(401, "Invalid or expired refresh token")
+    if payload.get("type") != "refresh": raise HTTPException(401, "Invalid refresh token")
+    key = f"auth:refresh:{hashlib.sha256(body.refresh_token.encode()).hexdigest()}"; user_id = cache_get(key)
+    if not user_id: raise HTTPException(401, "Refresh token has been revoked")
+    REDIS.delete(key); user = find_doc("users", user_id); access = make_token(user_id, "access", timedelta(minutes=ACCESS_MINUTES), user.get("tokenVersion", 0)); new_refresh = make_token(user_id, "refresh", timedelta(days=REFRESH_DAYS), user.get("tokenVersion", 0)); cache_set(f"auth:refresh:{hashlib.sha256(new_refresh.encode()).hexdigest()}", user_id, REFRESH_DAYS * 86400)
+    return {"access_token": access, "refresh_token": new_refresh, "token_type": "bearer", "expires_in": ACCESS_MINUTES * 60}
+
+@app.post("/api/auth/logout")
+def logout(body: RefreshIn, user=Depends(get_current_user)):
+    REDIS.delete(f"auth:refresh:{hashlib.sha256(body.refresh_token.encode()).hexdigest()}"); return {"ok": True}
+
+@app.post("/api/auth/forgot-password")
+def forgot_password(body: ForgotIn):
+    user = user_by_email(str(body.email).lower())
+    if user:
+        raw = secrets.token_urlsafe(32); cache_set(f"auth:reset:{hashlib.sha256(raw.encode()).hexdigest()}", user["_id"], RESET_MINUTES * 60); send_reset_email(str(body.email).lower(), raw)
+    return {"message": "If an account exists for that email, reset instructions have been sent."}
+
+@app.post("/api/auth/reset-password")
+def reset_password(body: ResetIn):
+    key = f"auth:reset:{hashlib.sha256(body.token.encode()).hexdigest()}"; user_id = cache_get(key)
+    if not user_id: raise HTTPException(400, "Invalid or expired reset token")
+    update_doc("users", user_id, {"passwordHash": pwd_context.hash(body.password.get_secret_value()), "tokenVersion": secrets.randbelow(2**31)}); REDIS.delete(key); return {"message": "Password reset successfully"}
+
+@app.get("/api/me")
+def me(user=Depends(get_current_user)): return {"id": user["_id"], "email": user["email"], "role": user["role"]}
+
 @app.get("/api/patients")
-def list_patients(search: str = "", blood: str = "", status: str = ""):
-    cached = cache_get("cache:patients:all")
-    if cached is None:
-        cached = get_collection("patients")
-        cache_set("cache:patients:all", cached, ttl=120)
-    result = cached
-    if search:
-        q = search.lower()
-        result = [p for p in result if q in f"{p['firstName']} {p['lastName']} {p['patientId']} {p['phone']}".lower()]
-    if blood:
-        result = [p for p in result if p.get("bloodType") == blood]
-    if status:
-        result = [p for p in result if p.get("status") == status]
+def list_patients(search: str = "", blood: str = "", status_: str = Query("", alias="status"), user=Depends(get_current_user)):
+    result = list_cached("patients", 120)
+    if search: result = [p for p in result if search.lower() in f"{p.get('firstName','')} {p.get('lastName','')} {p.get('patientId','')} {p.get('phone','')}".lower()]
+    if blood: result = [p for p in result if p.get("bloodType") == blood]
+    if status_: result = [p for p in result if p.get("status") == status_]
     return {"data": result, "count": len(result)}
-
 @app.get("/api/patients/{pid}")
-def get_patient(pid: str):
-    cached = cache_get(f"cache:patient:{pid}")
-    if cached:
-        return cached
-    doc = find_doc("patients", pid)
-    cache_set(f"cache:patient:{pid}", doc, ttl=300)
-    return doc
-
+def get_patient(pid: str, user=Depends(get_current_user)):
+    cached = cache_get(f"cache:patients:{pid}"); result = cached or serialize(find_doc("patients", pid)); cache_set(f"cache:patients:{pid}", result, 300); return result
 @app.post("/api/patients", status_code=201)
-def create_patient(p: PatientIn):
-    data = p.dict()
-    count = len(get_collection("patients"))
-    data["patientId"] = data.get("patientId") or f"PC-{str(count+1).zfill(4)}"
-    return insert_doc("patients", data)
-
+def create_patient(p: PatientIn, user=Depends(get_current_user)):
+    data = p.model_dump(); data["patientId"] = data.get("patientId") or f"PC-{len(all_docs('patients'))+1:04d}"; return insert_doc("patients", data)
 @app.put("/api/patients/{pid}")
-def update_patient(pid: str, p: PatientIn):
-    REDIS.delete(f"cache:patient:{pid}")
-    return update_doc("patients", pid, p.dict(exclude_none=True))
-
+def update_patient(pid: str, p: PatientIn, user=Depends(get_current_user)): return update_doc("patients", pid, p.model_dump(exclude_none=True))
 @app.delete("/api/patients/{pid}")
-def remove_patient(pid: str):
-    REDIS.delete(f"cache:patient:{pid}")
-    delete_doc("patients", pid)
-    return {"ok": True}
+def remove_patient(pid: str, user=Depends(require_admin)): delete_doc("patients", pid); return {"ok": True}
 
-# ─────────────────────────────────────────
-# Routes – Appointments
-# ─────────────────────────────────────────
 @app.get("/api/appointments")
-def list_appointments(type: str = "", status: str = "", date_: str = Query("", alias="date"), patientId: str = ""):
-    cached = cache_get("cache:appointments:all")
-    if cached is None:
-        cached = get_collection("appointments")
-        cache_set("cache:appointments:all", cached, ttl=60)
-    result = cached
-    if type:   result = [a for a in result if a.get("type") == type]
-    if status: result = [a for a in result if a.get("status") == status]
-    if date_:  result = [a for a in result if a.get("date") == date_]
-    if patientId: result = [a for a in result if a.get("patientId") == patientId]
-    result.sort(key=lambda a: (a.get("date",""), a.get("time","")), reverse=True)
-    return {"data": result, "count": len(result)}
-
-@app.get("/api/appointments/{aid}")
-def get_appointment(aid: str):
-    return find_doc("appointments", aid)
-
-@app.post("/api/appointments", status_code=201)
-def create_appointment(a: AppointmentIn):
-    return insert_doc("appointments", a.dict())
-
-@app.put("/api/appointments/{aid}/status")
-def update_appointment_status(aid: str, body: StatusUpdate):
-    return update_doc("appointments", aid, {"status": body.status})
-
-@app.delete("/api/appointments/{aid}")
-def remove_appointment(aid: str):
-    delete_doc("appointments", aid)
-    return {"ok": True}
-
+def list_appointments(type: str = "", status_: str = Query("", alias="status"), date_: str = Query("", alias="date"), patientId: str = "", user=Depends(get_current_user)):
+    result = list_cached("appointments", 60)
+    for field, value in (("type", type), ("status", status_), ("date", date_), ("patientId", patientId)):
+        if value: result = [a for a in result if a.get(field) == value]
+    result.sort(key=lambda a: (a.get("date", ""), a.get("time", "")), reverse=True); return {"data": result, "count": len(result)}
 @app.get("/api/appointments/slots/{date_str}")
-def get_booked_slots(date_str: str):
-    appts = get_collection("appointments")
-    booked = [a["time"] for a in appts if a.get("date") == date_str and a.get("status") != "Cancelled"]
-    return {"booked": booked}
+def get_booked_slots(date_str: str, user=Depends(get_current_user)): return {"booked": [a["time"] for a in all_docs("appointments") if a.get("date") == date_str and a.get("status") != "Cancelled"]}
+@app.get("/api/appointments/{aid}")
+def get_appointment(aid: str, user=Depends(get_current_user)): return serialize(find_doc("appointments", aid))
+@app.post("/api/appointments", status_code=201)
+def create_appointment(a: AppointmentIn, user=Depends(get_current_user)): return insert_doc("appointments", a.model_dump())
+@app.put("/api/appointments/{aid}/status")
+def update_appointment_status(aid: str, body: StatusUpdate, user=Depends(get_current_user)): return update_doc("appointments", aid, {"status": body.status})
+@app.delete("/api/appointments/{aid}")
+def remove_appointment(aid: str, user=Depends(require_admin)): delete_doc("appointments", aid); return {"ok": True}
 
-# ─────────────────────────────────────────
-# Routes – Treatments
-# ─────────────────────────────────────────
 @app.get("/api/treatments")
-def list_treatments(patientId: str = ""):
-    cached = cache_get("cache:treatments:all")
-    if cached is None:
-        cached = get_collection("treatments")
-        cache_set("cache:treatments:all", cached, ttl=180)
-    result = cached
-    if patientId:
-        result = [t for t in result if t.get("patientId") == patientId]
-    result.sort(key=lambda t: t.get("date",""), reverse=True)
-    return {"data": result, "count": len(result)}
-
+def list_treatments(patientId: str = "", user=Depends(get_current_user)):
+    result = list_cached("treatments", 180)
+    if patientId: result = [t for t in result if t.get("patientId") == patientId]
+    result.sort(key=lambda t: t.get("date", ""), reverse=True); return {"data": result, "count": len(result)}
 @app.post("/api/treatments", status_code=201)
-def create_treatment(t: TreatmentIn):
-    return insert_doc("treatments", t.dict())
-
+def create_treatment(t: TreatmentIn, user=Depends(get_current_user)): return insert_doc("treatments", t.model_dump())
 @app.delete("/api/treatments/{tid}")
-def remove_treatment(tid: str):
-    delete_doc("treatments", tid)
-    return {"ok": True}
+def remove_treatment(tid: str, user=Depends(require_admin)): delete_doc("treatments", tid); return {"ok": True}
 
-# ─────────────────────────────────────────
-# Routes – Dashboard Stats
-# ─────────────────────────────────────────
 @app.get("/api/stats")
-def get_stats():
+def get_stats(user=Depends(get_current_user)):
     cached = cache_get("cache:stats")
-    if cached:
-        return {**cached, "_cached": True}
-    today_str = str(date.today())
-    patients = get_collection("patients")
-    appointments = get_collection("appointments")
-    treatments = get_collection("treatments")
-    stats = {
-        "totalPatients": len(patients),
-        "totalAppointments": len(appointments),
-        "todayCount": len([a for a in appointments if a.get("date") == today_str]),
-        "completed": len([a for a in appointments if a.get("status") == "Completed"]),
-        "scheduled": len([a for a in appointments if a.get("status") == "Scheduled"]),
-        "cancelled": len([a for a in appointments if a.get("status") == "Cancelled"]),
-        "treatmentBreakdown": {
-            "Checkup": len([t for t in treatments if t.get("type") == "Checkup"]),
-            "Surgery": len([t for t in treatments if t.get("type") in ["Surgery","Root Canal","Extraction"]]),
-            "Other": len([t for t in treatments if t.get("type") not in ["Checkup","Surgery","Root Canal","Extraction"]]),
-        },
-        "_cached": False
-    }
-    cache_set("cache:stats", stats, ttl=30)
-    return stats
-
-# ─────────────────────────────────────────
-# Routes – Cache Monitor
-# ─────────────────────────────────────────
+    if cached: return {**cached, "_cached": True}
+    patients, appointments, treatments = all_docs("patients"), all_docs("appointments"), all_docs("treatments"); today = str(date.today())
+    result = {"totalPatients": len(patients), "totalAppointments": len(appointments), "todayCount": sum(a.get("date") == today for a in appointments), "completed": sum(a.get("status") == "Completed" for a in appointments), "scheduled": sum(a.get("status") == "Scheduled" for a in appointments), "cancelled": sum(a.get("status") == "Cancelled" for a in appointments), "treatmentBreakdown": {"Checkup": sum(t.get("type") == "Checkup" for t in treatments), "Surgery": sum(t.get("type") in ["Surgery", "Root Canal", "Extraction"] for t in treatments), "Other": sum(t.get("type") not in ["Checkup", "Surgery", "Root Canal", "Extraction"] for t in treatments)}, "_cached": False}; cache_set("cache:stats", result, 30); return result
 @app.get("/api/cache/info")
-def cache_info():
-    keys = REDIS.keys("*")
-    entries = []
-    for k in keys:
-        ttl = REDIS.ttl(k)
-        entries.append({"key": k, "ttl": ttl})
-    total = CACHE_STATS["hits"] + CACHE_STATS["misses"]
-    return {
-        "keys": entries,
-        "hits": CACHE_STATS["hits"],
-        "misses": CACHE_STATS["misses"],
-        "hitRate": round(CACHE_STATS["hits"] / total * 100) if total else 0
-    }
-
+def cache_info(user=Depends(require_admin)):
+    keys = REDIS.scan_iter(match="cache:*"); entries = [{"key": k, "ttl": REDIS.ttl(k)} for k in keys]; total = CACHE_STATS["hits"] + CACHE_STATS["misses"]; return {"keys": entries, "hits": CACHE_STATS["hits"], "misses": CACHE_STATS["misses"], "hitRate": round(CACHE_STATS["hits"] / total * 100) if total else 0}
 @app.post("/api/cache/flush")
-def flush_cache():
-    REDIS.flushall()
-    CACHE_STATS["hits"] = 0
-    CACHE_STATS["misses"] = 0
-    return {"ok": True, "message": "Cache flushed"}
-
+def flush_cache(user=Depends(require_admin)):
+    keys = list(REDIS.scan_iter(match="cache:*"));
+    if keys: REDIS.delete(*keys)
+    CACHE_STATS.update(hits=0, misses=0); return {"ok": True, "message": "Cache flushed"}
 @app.post("/api/cache/warmup")
-def warmup_cache():
-    cache_set("cache:patients:all", get_collection("patients"), 300)
-    cache_set("cache:appointments:all", get_collection("appointments"), 120)
-    cache_set("cache:treatments:all", get_collection("treatments"), 180)
+def warmup_cache(user=Depends(require_admin)):
+    for c, ttl in (("patients", 300), ("appointments", 120), ("treatments", 180)): cache_set(f"cache:{c}:all", [serialize(d) for d in all_docs(c)], ttl)
     return {"ok": True, "warmed": 3}
 
-# ─────────────────────────────────────────
-# Serve Frontend
-# ─────────────────────────────────────────
 @app.get("/")
-def root():
-    return FileResponse(BASE / "templates" / "index.html")
-
+def root(): return FileResponse(BASE / "templates" / "index.html")
 @app.get("/health")
-def health():
-    """Liveness probe — is the process alive?"""
-    return {"status": "ok", "env": APP_ENV}
-
+def health(): return {"status": "ok", "env": APP_ENV}
 @app.get("/ready")
 def ready():
-    """Readiness probe — can we serve traffic?"""
-    try:
-        REDIS.ping()
-        redis_ok = True
-    except Exception:
-        redis_ok = False
-    db_ok = Path(DB_PATH).exists()
-    status = "ready" if db_ok else "not_ready"
-    code   = 200 if db_ok else 503
-    return JSONResponse(
-        status_code=code,
-        content={"status": status, "redis": redis_ok, "db": db_ok, "env": APP_ENV}
-    )
+    try: REDIS.ping(); redis_ok = True
+    except Exception: redis_ok = False
+    try: db_ok = using_memory() or bool(mongo_client.admin.command("ping"))
+    except Exception: db_ok = False
+    ok = redis_ok and db_ok; return JSONResponse(status_code=200 if ok else 503, content={"status": "ready" if ok else "not_ready", "redis": redis_ok, "db": db_ok, "env": APP_ENV})
 
 @app.on_event("startup")
 def startup():
-    logger.info("PearlCare startup — seeding demo data if empty")
-    seed()
-    logger.info("Startup complete")
-
+    global mongo_client, mongo_db, REDIS
+    if using_memory():
+        REDIS = fakeredis.FakeRedis(decode_responses=True)
+    else:
+        REDIS = redis.Redis.from_url(REDIS_URL, decode_responses=True, socket_connect_timeout=3, socket_timeout=3); REDIS.ping()
+    if not using_memory():
+        mongo_client = MongoClient(MONGO_URI, serverSelectionTimeoutMS=3000); mongo_client.admin.command("ping"); mongo_db = mongo_client[MONGO_DB]
+        mongo_db.users.create_index("email", unique=True); mongo_db.patients.create_index("patientId", unique=True); mongo_db.appointments.create_index([("date", ASCENDING), ("patientId", ASCENDING)])
+    logger.info("PearlCare started with MongoDB=%s", not using_memory())
 @app.on_event("shutdown")
 def shutdown():
-    logger.info("PearlCare shutting down gracefully")
-
-if __name__ == "__main__":
-    import uvicorn
-    uvicorn.run("main:app", host="0.0.0.0", port=8000, reload=True)
+    if mongo_client: mongo_client.close()
+    if REDIS: REDIS.close()

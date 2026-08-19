@@ -7,7 +7,7 @@
 [![Python](https://img.shields.io/badge/python-3.12-blue?logo=python)](https://python.org)
 [![FastAPI](https://img.shields.io/badge/FastAPI-0.115-009688?logo=fastapi)](https://fastapi.tiangolo.com)
 
-> Full-stack dental clinic management — patients, appointments, treatments, Redis cache — containerised for production.
+> Full-stack dental clinic management — JWT-protected patients, appointments, treatments, MongoDB persistence, Redis caching, and password reset — containerised for production.
 
 ## Quick Start
 ```bash
@@ -18,7 +18,7 @@ chmod +x deploy.sh && ./deploy.sh setup && ./deploy.sh up
 
 ## Architecture
 ```
-Browser → Nginx (80/443) → Gunicorn/FastAPI (4 workers) → Redis + db.json
+Browser → Nginx (80/443) → Gunicorn/FastAPI (4 workers) → MongoDB + Redis
 ```
 
 ## Deploy Commands
@@ -45,8 +45,15 @@ Browser → Nginx (80/443) → Gunicorn/FastAPI (4 workers) → Redis + db.json
 | `DEPLOY_PATH` | `/opt/pearlcare` |
 
 ## API Endpoints
-`GET /health` · `GET /ready` · `GET /metrics` · `GET /api/stats`
-`/api/patients` · `/api/appointments` · `/api/treatments` · `/api/cache`
+`GET /health` · `GET /ready` · `GET /api/docs` (development)
+`POST /api/auth/register` · `POST /api/auth/login` · `POST /api/auth/refresh` · `POST /api/auth/forgot-password` · `POST /api/auth/reset-password`
+`/api/patients` · `/api/appointments` · `/api/treatments` · `/api/cache` (Bearer JWT required)
+
+## Authentication and password reset
+Register the first account to create the administrator. Later registrations are staff accounts. Send the access token as `Authorization: Bearer <token>`. Access tokens expire quickly; refresh tokens rotate and are revoked after use. Forgot-password always returns the same response whether an email exists. Configure `SMTP_*` in `.env` to deliver reset links; never expose reset tokens in production logs.
+
+## Production configuration
+Copy `.env.example` to `.env`, set a random `SECRET_KEY` (at least 32 characters), `MONGO_URI`, `MONGO_DB`, `REDIS_URL` or Redis host settings, `CORS_ORIGINS`, and SMTP settings. Do not mount or use `db.json` in production. Back up MongoDB with `mongodump` and protect `.env` as a secret.
 
 ## Tests
 ```bash

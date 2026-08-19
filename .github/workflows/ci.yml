@@ -59,20 +59,19 @@ jobs:
         run: pip install -r requirements.txt pytest pytest-asyncio httpx
 
       - name: Run tests
-        run: pytest tests/ -v --tb=short 2>/dev/null || echo "No tests yet — skipping"
+        run: pytest tests/ -v --tb=short
         env:
           APP_ENV: testing
-          DB_PATH: /tmp/test_db.json
+          DB_BACKEND: memory
 
       - name: Smoke test — import app
         run: |
           python3 -c "
           import sys, os
           os.environ['APP_ENV'] = 'testing'
-          os.environ['DB_PATH'] = '/tmp/smoke_db.json'
-          from main import app, seed
-          seed()
-          print('✅ App imports and seeds OK')
+          os.environ['DB_BACKEND'] = 'memory'
+          from main import app
+          print('✅ App imports successfully')
           "
 
   # ────────────────────────────────────────────────

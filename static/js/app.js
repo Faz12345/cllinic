@@ -11,13 +11,27 @@
 const API = {
   base: "",
   async req(method, path, body = null) {
+    const accessToken = localStorage.getItem("pearlcare_access_token");
     const opts = {
       method,
-      headers: { "Content-Type": "application/json" },
+      headers: { "Content-Type": "application/json", ...(accessToken ? { Authorization: `Bearer ${accessToken}` } : {}) },
     };
     if (body) opts.body = JSON.stringify(body);
     try {
-      const r = await fetch(this.base + path, opts);
+      let r = await fetch(this.base + path, opts);
+      if (r.status === 401 && !path.startsWith("/api/auth/")) {
+        const refreshToken = localStorage.getItem("pearlcare_refresh_token");
+        if (refreshToken) {
+          const refresh = await fetch(this.base + "/api/auth/refresh", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ refresh_token: refreshToken }) });
+          if (refresh.ok) {
+            const tokens = await refresh.json();
+            localStorage.setItem("pearlcare_access_token", tokens.access_token);
+            localStorage.setItem("pearlcare_refresh_token", tokens.refresh_token);
+            opts.headers.Authorization = `Bearer ${tokens.access_token}`;
+            r = await fetch(this.base + path, opts);
+          }
+        }
+      }
       if (!r.ok) {
         const err = await r.json().catch(() => ({}));
         throw new Error(err.detail || `HTTP ${r.status}`);
@@ -32,6 +46,10 @@ const API = {
   post:   (p, b) => API.req("POST",   p, b),
   put:    (p, b) => API.req("PUT",    p, b),
   delete: (p)    => API.req("DELETE", p),
+  auth: {
+    login: (d) => API.post("/api/auth/login", d),
+    forgot: (d) => API.post("/api/auth/forgot-password", d),
+  },
 
   patients:     {
     list: (q="",blood="",status="") => API.get(`/api/patients?search=${encodeURIComponent(q)}&blood=${blood}&status=${status}`),
@@ -740,5 +758,22 @@ function onSearch(val) {
 // Init
 // ─────────────────────────────────────────
 document.addEventListener("DOMContentLoaded", () => {
-  navigate("dashboard");
+  ensureAuth();
 });
+
+async function ensureAuth() {
+  if (localStorage.getItem("pearlcare_access_token")) { navigate("dashboard"); return; }
+  const email = window.prompt("PearlCare email");
+  if (!email) return;
+  const password = window.prompt("Password (minimum 12 characters)");
+  if (!password) return;
+  try {
+    const tokens = await API.auth.login({ email, password });
+    localStorage.setItem("pearlcare_access_token", tokens.access_token);
+    localStorage.setItem("pearlcare_refresh_token", tokens.refresh_token);
+    navigate("dashboard");
+  } catch (_) {
+    const reset = window.confirm("Login failed. Send password-reset instructions?");
+    if (reset) await API.auth.forgot({ email }).catch(() => {});
+  }
+}

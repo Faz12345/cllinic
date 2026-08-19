@@ -38,10 +38,7 @@ COPY --chown=appuser:appgroup gunicorn.conf.py ./gunicorn.conf.py
 COPY --chown=appuser:appgroup templates/       ./templates/
 COPY --chown=appuser:appgroup static/          ./static/
 
-RUN mkdir -p /app/data /app/logs && \
-    chown -R appuser:appgroup /app/data /app/logs && \
-    echo '{"patients":[],"appointments":[],"treatments":[],"activity":[]}' \
-    > /app/db.json && chown appuser:appgroup /app/db.json
+RUN mkdir -p /app/logs && chown -R appuser:appgroup /app/logs
 
 ENV PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1 \
@@ -50,12 +47,12 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
     PORT=8000 \
     WORKERS=4 \
     LOG_LEVEL=info \
-    DB_PATH=/app/db.json
+    MONGO_DB=pearlcare
 
 USER appuser
 EXPOSE 8000
 
 HEALTHCHECK --interval=30s --timeout=10s --start-period=20s --retries=3 \
-  CMD curl -f http://localhost:8000/api/stats || exit 1
+    CMD curl -f http://localhost:8000/health || exit 1
 
 CMD ["python3", "-m", "gunicorn", "main:app", "--config", "gunicorn.conf.py"]

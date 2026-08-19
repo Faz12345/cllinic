@@ -67,7 +67,6 @@ case "$cmd" in
       --name "$CONTAINER" \
       --restart unless-stopped \
       -p "${PORT}:8000" \
-      -v "$(pwd)/db.json:/app/db.json" \
       "$IMAGE"
 
     echo ""

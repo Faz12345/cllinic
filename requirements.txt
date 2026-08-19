@@ -7,10 +7,12 @@ gunicorn==23.0.0
 pydantic==2.9.2
 aiofiles==24.1.0
 python-multipart==0.0.12
+email-validator==2.2.0
 
 # ── Cache ────────────────────────────────────────────
 redis==5.1.1
 fakeredis==2.26.1
+pymongo==4.10.1
 
 # ── Security ─────────────────────────────────────────
 python-jose[cryptography]==3.3.0

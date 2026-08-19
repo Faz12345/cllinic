@@ -13,6 +13,7 @@ def temp_db(tmp_path, monkeypatch):
     db_file = tmp_path / "test_db.json"
     db_file.write_text('{"patients":[],"appointments":[],"treatments":[],"activity":[]}')
     monkeypatch.setenv("APP_ENV", "testing")
+    monkeypatch.setenv("DB_BACKEND", "memory")
     monkeypatch.setenv("DB_PATH", str(db_file))
     yield db_file
 
@@ -30,7 +31,12 @@ def client(temp_db):
     from fastapi.testclient import TestClient
     import main as app_module
     app_module.DB_FILE = temp_db
-    return TestClient(app_module.app)
+    test_client = TestClient(app_module.app)
+    registered = test_client.post("/api/auth/register", json={"email": "admin@example.com", "password": "A-strong-test-password"})
+    assert registered.status_code == 201
+    tokens = test_client.post("/api/auth/login", json={"email": "admin@example.com", "password": "A-strong-test-password"}).json()
+    test_client.headers.update({"Authorization": f"Bearer {tokens['access_token']}"})
+    return test_client
 
 
 # ── Health endpoints ─────────────────────────────
